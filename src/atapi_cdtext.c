@@ -59,11 +59,61 @@ static const uint16_t CP1252_80_9F[32] = {
 /* Max. UTF-8 bytes per CD-TEXT byte (Windows-1252 0x80..0x9F maps up to U+20AC) */
 #define UTF8_MAX_PER_BYTE 3
 
+/* True if @p src is valid UTF-8 and contains at least one multi-byte UTF-8 sequence */
+static bool is_valid_utf8_multibyte(const uint8_t *src, size_t len)
+{
+    bool has_mb = false;
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = src[i];
+        if (c < 0x80) {
+            i++;
+        } else if ((c & 0xE0) == 0xC0) {
+            if (c < 0xC2 || i + 1 >= len || (src[i + 1] & 0xC0) != 0x80) {
+                return false;
+            }
+            has_mb = true;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 >= len || (src[i + 1] & 0xC0) != 0x80 || (src[i + 2] & 0xC0) != 0x80) {
+                return false;
+            }
+            if ((c == 0xE0 && src[i + 1] < 0xA0) || (c == 0xED && src[i + 1] >= 0xA0)) {
+                return false;
+            }
+            has_mb = true;
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (c > 0xF4 || i + 3 >= len || (src[i + 1] & 0xC0) != 0x80 ||
+                (src[i + 2] & 0xC0) != 0x80 || (src[i + 3] & 0xC0) != 0x80) {
+                return false;
+            }
+            if ((c == 0xF0 && src[i + 1] < 0x90) || (c == 0xF4 && src[i + 1] >= 0x90)) {
+                return false;
+            }
+            has_mb = true;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return has_mb;
+}
+
 /* Append @p len bytes to the pool, converting to UTF-8. Returns the string start. */
 static char *pool_add(char **wr, const uint8_t *src, size_t len, uint8_t charset)
 {
     char *start = *wr;
     char *p = start;
+    /* Many modern burning tools write valid UTF-8 directly while leaving charset as ISO-8859-1 or ASCII.
+     * Preserve valid multi-byte UTF-8 verbatim instead of turning it into Latin-1 mojibake or '?'. */
+    if ((charset == CHARSET_ISO8859_1 || charset == CHARSET_ASCII) && is_valid_utf8_multibyte(src, len)) {
+        memcpy(p, src, len);
+        p += len;
+        *p++ = '\0';
+        *wr = p;
+        return start;
+    }
     for (size_t i = 0; i < len; i++) {
         uint8_t c = src[i];
         if (charset == CHARSET_ISO8859_1 && c >= 0x80 && c <= 0x9F) {
@@ -158,24 +208,48 @@ esp_err_t atapi_host_read_cd_text(atapi_host_device_handle_t handle, atapi_cd_te
             if (track < 0) {
                 track = pk[1] & 0x7F;
             }
-            for (int j = 0; j < PACK_TEXT_LEN; j++) {
-                uint8_t c = pk[4 + j];
-                if (c != '\0') {
-                    if (acc_len < sizeof(acc)) {
-                        acc[acc_len++] = c;
+            bool dbcc = (pk[3] & 0x80) != 0;
+            if (dbcc) {
+                /* Double-byte character mode (e.g. MS-JIS / CJK): 2-byte NUL (0x00 0x00) terminator */
+                for (int j = 0; j + 1 < PACK_TEXT_LEN; j += 2) {
+                    uint8_t c0 = pk[4 + j], c1 = pk[4 + j + 1];
+                    if (c0 != '\0' || c1 != '\0') {
+                        if (acc_len + 2 <= sizeof(acc)) {
+                            acc[acc_len++] = c0;
+                            acc[acc_len++] = c1;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                /* End of string for 'track' */
-                if (track <= ATAPI_MAX_TRACKS && acc_len > 0) {
-                    if (acc_len == 1 && acc[0] == '\t' && track > 0) {
-                        cdtext->text[field][track] = cdtext->text[field][track - 1];
-                    } else {
-                        cdtext->text[field][track] = pool_add(&wr, acc, acc_len, cdtext->charset);
+                    if (track <= ATAPI_MAX_TRACKS && acc_len > 0) {
+                        if (acc_len == 2 && acc[0] == '\t' && acc[1] == '\t' && track > 0) {
+                            cdtext->text[field][track] = cdtext->text[field][track - 1];
+                        } else {
+                            cdtext->text[field][track] = pool_add(&wr, acc, acc_len, cdtext->charset);
+                        }
                     }
+                    acc_len = 0;
+                    track++;
                 }
-                acc_len = 0;
-                track++;
+            } else {
+                for (int j = 0; j < PACK_TEXT_LEN; j++) {
+                    uint8_t c = pk[4 + j];
+                    if (c != '\0') {
+                        if (acc_len < sizeof(acc)) {
+                            acc[acc_len++] = c;
+                        }
+                        continue;
+                    }
+                    /* End of string for 'track' */
+                    if (track <= ATAPI_MAX_TRACKS && acc_len > 0) {
+                        if (acc_len == 1 && acc[0] == '\t' && track > 0) {
+                            cdtext->text[field][track] = cdtext->text[field][track - 1];
+                        } else {
+                            cdtext->text[field][track] = pool_add(&wr, acc, acc_len, cdtext->charset);
+                        }
+                    }
+                    acc_len = 0;
+                    track++;
+                }
             }
         }
     }
